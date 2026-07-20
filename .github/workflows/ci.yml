@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  checks:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.91.0
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo build --release --locked
+
+  dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses sources
+          arguments: --all-features
+
+  minio:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.91.0
+      - name: Start MinIO
+        run: |
+          docker run --detach --name minio \
+            --publish 9000:9000 \
+            --env MINIO_ROOT_USER=minioadmin \
+            --env MINIO_ROOT_PASSWORD=minioadmin \
+            --env MINIO_DOMAIN=s3.localhost \
+            minio/minio@sha256:77ff9f7e12549d269990b167fa21da010fa8b0beb40d6064569b8887e37c456b \
+            server /data --address :9000
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:9000/minio/health/live; then
+              break
+            fi
+            sleep 1
+          done
+          curl --fail --silent http://127.0.0.1:9000/minio/health/live
+          echo "127.0.0.1 s3.localhost compat-test.s3.localhost" | sudo tee -a /etc/hosts
+      - name: Create test bucket
+        env:
+          AWS_ACCESS_KEY_ID: minioadmin
+          AWS_SECRET_ACCESS_KEY: minioadmin
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_EC2_METADATA_DISABLED: "true"
+        run: |
+          aws --endpoint-url http://127.0.0.1:9000 s3api create-bucket --bucket compat-test
+          aws --endpoint-url http://127.0.0.1:9000 s3api put-bucket-policy \
+            --bucket compat-test \
+            --policy '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:*","Resource":["arn:aws:s3:::compat-test","arn:aws:s3:::compat-test/*"]}]}'
+      - run: cargo build --release --locked
+      - name: Test path style
+        env:
+          S3_COMPAT_ACCESS_KEY_ID: minioadmin
+          S3_COMPAT_SECRET_ACCESS_KEY: minioadmin
+          S3_COMPAT_BUCKET: compat-test
+        run: |
+          ./target/release/s3-compat \
+            --endpoint http://127.0.0.1:9000 \
+            --addressing-style path \
+            --report-json functional-path.json \
+            functional
+      - name: Test virtual-host style
+        env:
+          S3_COMPAT_ACCESS_KEY_ID: minioadmin
+          S3_COMPAT_SECRET_ACCESS_KEY: minioadmin
+          S3_COMPAT_BUCKET: compat-test
+        run: |
+          ./target/release/s3-compat \
+            --endpoint http://s3.localhost:9000 \
+            --addressing-style virtual-host \
+            --report-json functional-virtual-host.json \
+            functional
+      - name: Test anonymous access
+        env:
+          S3_COMPAT_BUCKET: compat-test
+        run: |
+          ./target/release/s3-compat \
+            --endpoint http://127.0.0.1:9000 \
+            --anonymous \
+            --report-json functional-anonymous.json \
+            functional
+          jq -e '.schema_version == 5 and .result == "compatible" and .authentication_mode == "anonymous"' functional-anonymous.json
+      - name: Test mixed stress
+        env:
+          S3_COMPAT_ACCESS_KEY_ID: minioadmin
+          S3_COMPAT_SECRET_ACCESS_KEY: minioadmin
+          S3_COMPAT_BUCKET: compat-test
+        run: |
+          ./target/release/s3-compat \
+            --endpoint http://127.0.0.1:9000 \
+            --report-json stress-mixed.json \
+            stress \
+            --workload mixed \
+            --duration 3s \
+            --concurrency 2 \
+            --object-size-mib 17 \
+            --seed-objects 2 \
+            --range-size-kib 64 \
+            --max-total-gib 4 \
+            --write-verify-samples 3
+          jq -e '.schema_version == 5 and .result == "compatible" and ([.cases[] | select(.name == "stress workload") | .performance.successful_multipart_writes][0] > 0) and ([.cases[] | select(.name == "stress workload") | .performance.write_verification_completed][0] > 0)' stress-mixed.json
+      - name: Show MinIO logs on failure
+        if: failure()
+        run: docker logs minio
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: minio-compatibility-reports
+          path: |
+            functional-*.json
+            stress-*.json

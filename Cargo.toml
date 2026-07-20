@@ -1,0 +1,45 @@
+[package]
+name = "s3-compat"
+edition = "2024"
+publish = false
+rust-version = "1.91"
+version = "0.1.0"
+description = "S3 compatibility checks for a versioned OpenDAL analytics workload"
+license = "Apache-2.0"
+readme = "README.md"
+keywords = ["s3", "compatibility", "opendal", "object-storage"]
+categories = ["command-line-utilities", "development-tools::testing"]
+exclude = ["dist/**"]
+
+[dependencies]
+clap = { version = "4.5", features = ["derive", "color"] }
+futures = "0.3"
+humantime = "2.1"
+opendal = { version = "=0.58.0", default-features = false, features = [
+  "executors-tokio",
+  "layers-retry",
+  "layers-timeout",
+  "services-s3",
+] }
+opendal-http-transport-reqwest = { version = "=0.58.0", default-features = false }
+reqwest = { version = "0.13.3", default-features = false, features = [
+  "default-tls",
+  "http2",
+  "system-proxy",
+] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+tokio = { version = "1.42", default-features = false, features = [
+  "macros",
+  "rt-multi-thread",
+  "signal",
+] }
+uuid = { version = "1.11", features = ["v7"] }
+
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
